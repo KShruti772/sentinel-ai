@@ -10,7 +10,7 @@ const api = axios.create({
 });
 
 export const alertsAPI = {
-  getAlerts: (limit = 100, zone, status, threatLevel, search) =>
+  getAlerts: (limit = 100, zone, status, threatLevel, search, assignedTo) =>
     api.get('/alerts', {
       params: {
         limit,
@@ -18,6 +18,7 @@ export const alertsAPI = {
         status: status || undefined,
         threat_level: threatLevel || undefined,
         search: search || undefined,
+        assigned_to: assignedTo || undefined,
       },
     }),
   getAlertById: (id) => api.get(`/alerts/${id}`),
@@ -30,6 +31,14 @@ export const alertsAPI = {
   getStats: () => api.get('/stats'),
   getStatus: () => api.get('/status'),
   getLatestFrameAnalysis: () => api.get('/frame-analysis/latest'),
+};
+
+export const authAPI = {
+  register: (user) => api.post('/register', user),
+  login: (credentials) => api.post('/login', credentials),
+  updateLocation: (userId, latitude, longitude) =>
+    api.post('/update-location', { user_id: userId, lat: latitude, long: longitude }),
+  getUsers: (role) => api.get('/users', { params: { role: role || undefined } }),
 };
 
 export const healthAPI = {

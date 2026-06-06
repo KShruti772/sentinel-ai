@@ -13,8 +13,9 @@ from fastapi.staticfiles import StaticFiles
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 
-from app.api import alerts_router, health_router, notifications_router, stats_router
-from app.api.alerts import set_alert_manager, set_system_status_provider
+from app.api import alerts_router, auth_router, health_router, notifications_router, stats_router
+from app.api.alerts import set_alert_manager, set_staff_manager as set_alert_staff_manager, set_system_status_provider
+from app.api.auth import set_staff_manager as set_auth_staff_manager
 from app.api.notifications import set_notification_service
 from app.services import (
     AIDetectionService,
@@ -23,6 +24,8 @@ from app.services import (
     ThreatEngine,
     VideoProcessor,
 )
+from app.services.database import init_database
+from app.services.staff_manager import StaffManager
 
 
 logging.basicConfig(level=logging.INFO)
@@ -57,19 +60,34 @@ app.add_middleware(
 
 class ConnectionManager:
     def __init__(self):
-        self.active_connections: list[WebSocket] = []
+        self.active_connections: list[dict] = []
 
     async def connect(self, websocket: WebSocket):
         await websocket.accept()
-        self.active_connections.append(websocket)
+        self.active_connections.append({
+            "socket": websocket,
+            "role": websocket.query_params.get("role", "admin"),
+            "user_id": websocket.query_params.get("user_id"),
+        })
         print("Client connected:", len(self.active_connections))
         logger.info("✅ Client connected. Total connections: %d", len(self.active_connections))
 
     def disconnect(self, websocket: WebSocket):
-        if websocket in self.active_connections:
-            self.active_connections.remove(websocket)
+        before = len(self.active_connections)
+        self.active_connections = [
+            connection for connection in self.active_connections if connection["socket"] is not websocket
+        ]
+        if before != len(self.active_connections):
             print("Client disconnected:", len(self.active_connections))
             logger.info("❌ Client disconnected. Total connections: %d", len(self.active_connections))
+
+    def can_receive(self, connection: dict, message: dict) -> bool:
+        if connection.get("role") == "admin":
+            return True
+        if message.get("type") not in {"alert", "alert_update"}:
+            return True
+        alert = message.get("data") or {}
+        return alert.get("assigned_to") == connection.get("user_id")
 
     async def broadcast(self, message: dict):
         """Broadcast message to all connected clients"""
@@ -80,10 +98,11 @@ class ConnectionManager:
         disconnected = []
         for connection in self.active_connections:
             try:
-                await connection.send_json(message)
+                if self.can_receive(connection, message):
+                    await connection["socket"].send_json(message)
             except Exception as exc:
                 logger.warning("📤 Failed to send to client: %s", exc)
-                disconnected.append(connection)
+                disconnected.append(connection["socket"])
 
         # Clean up disconnected clients
         for connection in disconnected:
@@ -93,13 +112,17 @@ class ConnectionManager:
             logger.debug("📡 Broadcast sent to %d client(s)", len(self.active_connections))
 
 
+init_database()
 manager = ConnectionManager()
 alert_manager = AlertManager(max_alerts=1000)
 threat_engine = ThreatEngine()
 notification_service = NotificationService()
+staff_manager = StaffManager()
 
 set_alert_manager(alert_manager)
 set_notification_service(notification_service)
+set_alert_staff_manager(staff_manager)
+set_auth_staff_manager(staff_manager)
 
 snapshots_dir = Path("./snapshots")
 snapshots_dir.mkdir(exist_ok=True, parents=True)
@@ -177,7 +200,11 @@ def handle_alert_event(alert, event="alert"):
 
 def handle_mobile_notification_event(alert, event="alert"):
     if event == "alert":
-        asyncio.create_task(notification_service.send_high_risk_alert(alert))
+        assigned_phone = (alert.assigned_staff or {}).get("phone") if hasattr(alert, "assigned_staff") else None
+        if assigned_phone:
+            asyncio.create_task(notification_service.send_alert_to_staff(alert, assigned_phone))
+        else:
+            asyncio.create_task(notification_service.send_high_risk_alert(alert))
 
 
 alert_manager.register_callback(handle_alert_event)
@@ -208,6 +235,7 @@ def get_system_status():
 set_system_status_provider(get_system_status)
 
 app.include_router(alerts_router)
+app.include_router(auth_router)
 app.include_router(stats_router)
 app.include_router(health_router)
 app.include_router(notifications_router)

@@ -274,6 +274,15 @@ function StaffDashboard({
                         </div>
                       </div>
 
+                      {alert.assigned_staff && (
+                        <div className="mt-3 rounded-2xl border border-emerald-400/20 bg-emerald-400/10 px-4 py-3">
+                          <div className="text-xs uppercase tracking-[0.18em] text-emerald-100/70">Assigned responder</div>
+                          <div className="mt-2 text-sm font-semibold text-white">
+                            {alert.assigned_staff.name} · {alert.assigned_staff.phone}
+                          </div>
+                        </div>
+                      )}
+
                       <div className="mt-5 flex flex-wrap gap-3">
                         <button
                           onClick={() => handleAction(onAcceptAlert, alert.id)}

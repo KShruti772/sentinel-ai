@@ -25,12 +25,16 @@ class Alert(BaseModel):
     threat_level: ThreatLevel
     timestamp: datetime
     zone: str
+    latitude: Optional[float] = None
+    longitude: Optional[float] = None
     status: AlertStatus = AlertStatus.NEW
+    assigned_to: Optional[str] = None
     description: Optional[str] = None
     reason: Optional[str] = None
     snapshot_path: Optional[str] = None
     detections: Optional[dict] = None
     camera_name: Optional[str] = None
+    assigned_staff: Optional[dict] = None
 
     model_config = ConfigDict(
         json_encoders={datetime: lambda value: value.isoformat()}
@@ -51,6 +55,10 @@ class AlertCreate(BaseModel):
     camera_name: Optional[str] = None
     objects: Optional[list] = None
     motion: Optional[float] = None
+    motion_score: Optional[float] = None
+    latitude: Optional[float] = None
+    longitude: Optional[float] = None
+    assigned_staff: Optional[dict] = None
 
 
 class AlertStatusUpdate(BaseModel):

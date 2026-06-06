@@ -14,6 +14,7 @@ import base64
 import os
 import time
 import uuid
+from collections import deque
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -34,17 +35,30 @@ FRAME_ANALYSIS_URL = f"{BACKEND_URL}/api/frame-analysis"
 MODEL_PATH = os.getenv("SENTINEL_MODEL", "yolov8n.pt")
 ZONE_NAME = os.getenv("SENTINEL_ZONE", "Camera-1")
 CAMERA_NAME = os.getenv("SENTINEL_CAMERA", "Camera-1")
+CAMERA_LATITUDE = float(os.getenv("SENTINEL_CAMERA_LAT", "12.9716"))
+CAMERA_LONGITUDE = float(os.getenv("SENTINEL_CAMERA_LON", "77.5946"))
 SNAPSHOTS_DIR = Path("backend") / "snapshots"
 SNAPSHOTS_DIR.mkdir(exist_ok=True, parents=True)
 
 PERSON_LABELS = {"person"}
-WEAPON_LABELS = {"knife", "scissors", "gun", "pistol", "rifle", "weapon"}
+WEAPON_LABELS = {
+    "knife",
+    "scissors",
+    "baseball bat",
+    "gun",
+    "pistol",
+    "rifle",
+    "hammer",
+    "weapon",
+}
 OBJECT_LABELS = {"bottle", "cell phone"}
 CONFIDENCE_THRESHOLD = float(os.getenv("SENTINEL_CONFIDENCE", "0.45"))
 PROCESS_EVERY_N_FRAMES = int(os.getenv("SENTINEL_PROCESS_EVERY", "3"))
 ALERT_COOLDOWN = timedelta(seconds=3)
 MOTION_THRESHOLD = float(os.getenv("SENTINEL_MOTION_THRESHOLD", "9.0"))
-SCENE_CHANGE_THRESHOLD = float(os.getenv("SENTINEL_SCENE_CHANGE_THRESHOLD", "18.0"))
+SCENE_CHANGE_THRESHOLD = float(os.getenv("SENTINEL_SCENE_CHANGE_THRESHOLD", "6.0"))
+STATIC_FRAME_THRESHOLD = float(os.getenv("SENTINEL_STATIC_FRAME_THRESHOLD", "1.5"))
+MOTION_AVERAGING_WINDOW = int(os.getenv("SENTINEL_MOTION_WINDOW", "5"))
 
 
 def open_camera():
@@ -124,51 +138,29 @@ def calculate_motion_score(frame, previous_gray):
     return round(motion_score, 4), gray
 
 
-def evaluate_threat(detections, motion_score):
+def evaluate_threat(detections, motion_score, change_detected):
     persons = [item for item in detections if item["class"] in PERSON_LABELS]
     weapons = [item for item in detections if item["class"] in WEAPON_LABELS]
     objects = [item for item in detections if item["class"] in OBJECT_LABELS]
     weapon_types = sorted({item["class"] for item in weapons})
-    fast_movement = motion_score >= MOTION_THRESHOLD
+    fast_movement = motion_score >= MOTION_THRESHOLD and change_detected
 
-    if persons and weapons:
+    if weapons and fast_movement:
         return {
             "level": "HIGH",
-            "title": "Armed individual detected",
-            "reason": f"{len(persons)} person(s) detected with weapon: {', '.join(weapon_types)}",
+            "title": "High threat movement",
+            "reason": f"Aggressive movement with object: {', '.join(weapon_types)}",
             "persons": persons,
             "weapons": weapons,
             "objects": objects,
             "motion_score": motion_score,
         }
 
-    if weapons:
-        return {
-            "level": "HIGH",
-            "title": "Weapon detected",
-            "reason": f"Weapon-like object detected: {', '.join(weapon_types)}",
-            "persons": persons,
-            "weapons": weapons,
-            "objects": objects,
-            "motion_score": motion_score,
-        }
-
-    if len(persons) >= 2 or (persons and fast_movement):
+    if len(persons) >= 2 and fast_movement:
         return {
             "level": "MEDIUM",
-            "title": "Elevated movement detected",
-            "reason": f"{len(persons)} person(s), motion score {motion_score:.2f}",
-            "persons": persons,
-            "weapons": weapons,
-            "objects": objects,
-            "motion_score": motion_score,
-        }
-
-    if persons:
-        return {
-            "level": "LOW",
-            "title": "Person detected",
-            "reason": f"{len(persons)} person(s) present in monitored area",
+            "title": "Group movement detected",
+            "reason": f"Multiple persons with high motion, motion score {motion_score:.2f}",
             "persons": persons,
             "weapons": weapons,
             "objects": objects,
@@ -177,8 +169,8 @@ def evaluate_threat(detections, motion_score):
 
     return {
         "level": "SAFE",
-        "title": "No threat detected",
-        "reason": "No person or weapon detected",
+        "title": "No suspicious activity",
+        "reason": "Objects or people are present without suspicious motion",
         "persons": persons,
         "weapons": weapons,
         "objects": objects,
@@ -228,7 +220,7 @@ def draw_overlay(frame, detections, threat):
 
 def should_send_alert(threat, last_alert_at, scene_changed):
     level = threat["level"]
-    if level not in {"HIGH", "MEDIUM"} and not scene_changed:
+    if level not in {"HIGH", "MEDIUM"} or not scene_changed:
         return False
 
     now = datetime.now()
@@ -245,23 +237,18 @@ def send_alert(threat, detections, annotated_frame, scene_changed):
     snapshot_path = SNAPSHOTS_DIR / snapshot_filename
     cv2.imwrite(str(snapshot_path), annotated_frame)
 
-    alert_level = "MEDIUM" if scene_changed and threat["level"] == "SAFE" else threat["level"]
-    alert_title = "Scene change detected" if scene_changed and threat["level"] == "SAFE" else threat["title"]
-    alert_reason = (
-        f"Significant frame movement detected, motion score {threat['motion_score']:.2f}"
-        if scene_changed and threat["level"] == "SAFE"
-        else threat["reason"]
-    )
-
     alert_payload = {
         "id": str(uuid.uuid4()),
-        "threat": alert_title,
-        "threat_level": alert_level,
+        "threat": threat["level"],
+        "threat_level": threat["level"],
         "zone": ZONE_NAME,
-        "reason": alert_reason,
+        "latitude": CAMERA_LATITUDE,
+        "longitude": CAMERA_LONGITUDE,
+        "reason": threat["reason"],
         "objects": [item["class"] for item in detections],
         "motion": threat["motion_score"],
-        "description": alert_reason,
+        "motion_score": threat["motion_score"],
+        "description": threat["reason"],
         "timestamp": datetime.now().isoformat(),
         "snapshot_path": f"/snapshots/{snapshot_filename}",
         "camera_name": CAMERA_NAME,
@@ -277,10 +264,10 @@ def send_alert(threat, detections, annotated_frame, scene_changed):
     }
     result = post_json(ALERTS_URL, alert_payload)
     if result:
-        print(f"[alert] {alert_level} {alert_title} sent to backend")
+        print(f"[alert] {threat['level']} {threat['reason']} sent to backend")
 
 
-def send_frame_analysis(frame_id, threat, detections, annotated_frame):
+def send_frame_analysis(frame_id, threat, detections, annotated_frame, scene_changed):
     post_json(
         FRAME_ANALYSIS_URL,
         {
@@ -297,6 +284,7 @@ def send_frame_analysis(frame_id, threat, detections, annotated_frame):
                 "has_person": bool(threat["persons"]),
                 "has_weapon": bool(threat["weapons"]),
                 "motion_score": threat["motion_score"],
+                "scene_changed": scene_changed,
                 "detections": detections,
                 "model": MODEL_PATH,
             },
@@ -330,6 +318,7 @@ def main():
     last_alert_at = {}
     last_annotated = None
     previous_gray = None
+    motion_history = deque(maxlen=MOTION_AVERAGING_WINDOW)
 
     try:
         while True:
@@ -341,13 +330,29 @@ def main():
             frame = cv2.resize(frame, (640, 480))
 
             if frame_id % PROCESS_EVERY_N_FRAMES == 0:
-                motion_score, previous_gray = calculate_motion_score(frame, previous_gray)
-                detections = extract_detections(model, frame, class_names)
-                threat = evaluate_threat(detections, motion_score)
+                raw_motion_score, previous_gray = calculate_motion_score(frame, previous_gray)
+                motion_history.append(raw_motion_score)
+                motion_score = round(sum(motion_history) / len(motion_history), 4)
                 scene_changed = motion_score >= SCENE_CHANGE_THRESHOLD
+
+                if motion_score < STATIC_FRAME_THRESHOLD:
+                    detections = []
+                    threat = {
+                        "level": "SAFE",
+                        "title": "Static frame ignored",
+                        "reason": "No meaningful motion in frame",
+                        "persons": [],
+                        "weapons": [],
+                        "objects": [],
+                        "motion_score": motion_score,
+                    }
+                else:
+                    detections = extract_detections(model, frame, class_names)
+                    threat = evaluate_threat(detections, motion_score, scene_changed)
+
                 last_annotated = draw_overlay(frame, detections, threat)
 
-                send_frame_analysis(frame_id, threat, detections, last_annotated)
+                send_frame_analysis(frame_id, threat, detections, last_annotated, scene_changed)
                 if should_send_alert(threat, last_alert_at, scene_changed):
                     send_alert(threat, detections, last_annotated, scene_changed)
 

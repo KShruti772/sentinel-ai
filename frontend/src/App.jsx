@@ -4,15 +4,17 @@ import { AnimatePresence, motion } from 'framer-motion';
 
 import Home from './pages/Home';
 import AdminDashboard from './components/AdminDashboard';
+import AuthGate from './components/AuthGate';
 import PopupAlert from './components/PopupAlert';
 import StaffDashboard from './components/StaffDashboard';
-import { alertsAPI } from './services/api';
+import { alertsAPI, authAPI } from './services/api';
 import websocketService from './services/websocket';
 
 const STORAGE_KEYS = {
   zones: 'sentinelai.zones',
   staff: 'sentinelai.staffAssignments',
   currentStaff: 'sentinelai.currentStaffId',
+  session: 'sentinelai.session',
 };
 
 const DEFAULT_ZONES = ['Camera-1', 'North Gate', 'Server Room', 'Warehouse Floor'];
@@ -89,6 +91,7 @@ function AppContent() {
   const [frameData, setFrameData] = useState(null);
   const [connectionStatus, setConnectionStatus] = useState(false);
   const [popupAlerts, setPopupAlerts] = useState([]);
+  const [session, setSession] = useState(() => readStorage(STORAGE_KEYS.session, null));
   const [zones, setZones] = useState(() => readStorage(STORAGE_KEYS.zones, DEFAULT_ZONES));
   const [staffAssignments, setStaffAssignments] = useState(() =>
     readStorage(STORAGE_KEYS.staff, DEFAULT_STAFF),
@@ -121,12 +124,19 @@ function AppContent() {
 
   const fetchAlerts = useCallback(async () => {
     try {
-      const response = await alertsAPI.getAlerts(200);
+      const response = await alertsAPI.getAlerts(
+        200,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        session?.role === 'staff' ? session.id : undefined,
+      );
       setAlerts(sortAlerts((response.data || []).map(formatAlert)));
     } catch (error) {
       console.error('Error fetching alerts:', error);
     }
-  }, []);
+  }, [session]);
 
   const fetchStats = useCallback(async () => {
     try {
@@ -225,6 +235,10 @@ function AppContent() {
   );
 
   useEffect(() => {
+    if (!session) {
+      return undefined;
+    }
+
     const onAlert = (data) => handleNewAlert(data);
     const onAlertUpdate = (data) => handleAlertUpdate(data);
     const onFrameUpdate = (data) => setFrameData(data);
@@ -239,7 +253,7 @@ function AppContent() {
     };
 
     console.log('🔧 App.jsx: Initializing WebSocket connection');
-    websocketService.connect().catch((error) => {
+    websocketService.connect(session).catch((error) => {
       console.error('❌ App.jsx: Failed to connect WebSocket:', error);
       setConnectionStatus(false);
     });
@@ -271,7 +285,7 @@ function AppContent() {
       websocketService.off('error', onDisconnected);
       websocketService.disconnect();
     };
-  }, [fetchAlerts, fetchLatestFrameAnalysis, fetchStats, handleAlertUpdate, handleNewAlert, mergeSystemStatus]);
+  }, [fetchAlerts, fetchLatestFrameAnalysis, fetchStats, handleAlertUpdate, handleNewAlert, mergeSystemStatus, session]);
 
   const liveStats = useMemo(() => {
     const alertsByLevel = alerts.reduce(
@@ -355,6 +369,41 @@ function AppContent() {
     writeStorage(STORAGE_KEYS.currentStaff, staffId);
   }, []);
 
+  const handleAuthenticated = useCallback(
+    (user) => {
+      setSession(user);
+      writeStorage(STORAGE_KEYS.session, user);
+      navigate(user.role === 'admin' ? '/admin' : '/staff');
+    },
+    [navigate],
+  );
+
+  useEffect(() => {
+    if (!session?.id || !navigator.geolocation) {
+      return undefined;
+    }
+
+    const sendLocation = () => {
+      navigator.geolocation.getCurrentPosition(
+        (position) => {
+          authAPI
+            .updateLocation(session.id, position.coords.latitude, position.coords.longitude)
+            .catch((error) => console.error('Location update failed:', error));
+        },
+        () => {},
+        { enableHighAccuracy: true, timeout: 8000, maximumAge: 5000 },
+      );
+    };
+
+    sendLocation();
+    const timer = window.setInterval(sendLocation, 12000);
+    return () => window.clearInterval(timer);
+  }, [session]);
+
+  if (!session) {
+    return <AuthGate onAuthenticated={handleAuthenticated} />;
+  }
+
   return (
     <div className="min-h-screen bg-[#06111a] text-slate-100">
       <div className="fixed right-5 top-24 z-50 flex w-[min(380px,calc(100vw-2.5rem))] flex-col gap-3">
@@ -396,8 +445,12 @@ function AppContent() {
                   stats={liveStats}
                   frameData={frameData}
                   connectionStatus={connectionStatus}
-                  staffAssignments={staffAssignments}
-                  currentStaffId={currentStaffId}
+                  staffAssignments={
+                    session.role === 'staff'
+                      ? [{ id: session.id, name: session.name, zone: session.assigned_zone }]
+                      : staffAssignments
+                  }
+                  currentStaffId={session.role === 'staff' ? session.id : currentStaffId}
                   onSelectStaff={selectStaff}
                   onAcceptAlert={(alertId) => runAlertAction((id) => alertsAPI.updateStatus(id, 'ACCEPTED'), alertId)}
                   onIgnoreAlert={(alertId) => runAlertAction((id) => alertsAPI.updateStatus(id, 'IGNORED'), alertId)}

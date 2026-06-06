@@ -10,7 +10,7 @@ class WebSocketService {
     this.manualClose = false;
   }
 
-  connect() {
+  connect(session = null) {
     if (this.ws?.readyState === WebSocket.OPEN) {
       console.log('✅ WebSocket already connected');
       return Promise.resolve();
@@ -21,7 +21,13 @@ class WebSocketService {
     }
 
     this.manualClose = false;
-    const wsUrl = BACKEND_URL.replace(/^https?/, 'ws') + '/ws/alerts';
+    const params = new URLSearchParams();
+    if (session?.id) {
+      params.set('user_id', session.id);
+      params.set('role', session.role);
+    }
+    const query = params.toString() ? `?${params.toString()}` : '';
+    const wsUrl = BACKEND_URL.replace(/^https?/, 'ws') + `/ws/alerts${query}`;
     console.log('🔗 Attempting WebSocket connection to:', wsUrl);
 
     this.connectPromise = new Promise((resolve, reject) => {

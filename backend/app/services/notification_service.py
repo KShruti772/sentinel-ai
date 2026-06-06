@@ -124,6 +124,41 @@ class NotificationService:
             results.append(result)
         return results
 
+    async def send_alert_to_staff(self, alert: Alert, phone_number: str) -> List[NotificationLog]:
+        """
+        Send an alert to a specific assigned staff member.
+        """
+        if not phone_number:
+            return [self._create_skipped_log(alert, "Assigned staff phone missing")]
+
+        if not self.enabled:
+            return [self._create_skipped_log(alert, "Mobile notifications disabled")]
+
+        if not self.client:
+            return [self._create_skipped_log(alert, "Twilio client not configured or twilio package missing")]
+
+        if not self.from_number:
+            return [self._create_skipped_log(alert, "Twilio sender number missing")]
+
+        key = f"{self._notification_key(alert)}:{phone_number}"
+        now = datetime.utcnow()
+        previous = self.last_sent_at_by_key.get(key)
+        if previous and now - previous < timedelta(seconds=self.rate_limit_seconds):
+            return [self._create_rate_limited_log(alert)]
+
+        self.last_sent_at_by_key[key] = now
+        message = self._format_message(alert)
+        snapshot_url = self._snapshot_url(alert)
+        return [
+            await asyncio.to_thread(
+                self._send_message_sync,
+                alert,
+                message,
+                snapshot_url,
+                phone_number,
+            )
+        ]
+
     def _send_message_sync(
         self,
         alert: Alert,

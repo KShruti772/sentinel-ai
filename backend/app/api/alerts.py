@@ -12,12 +12,14 @@ from ..models.alert import (
     ThreatLevel,
 )
 from ..services.alert_manager import AlertManager
+from ..services.staff_manager import StaffManager
 
 alerts_router = APIRouter(prefix="/api/alerts", tags=["alerts"])
 stats_router = APIRouter(prefix="/api", tags=["stats"])
 
 # Global alert manager instance (will be injected from main.py)
 alert_manager: AlertManager = None
+staff_manager: StaffManager = None
 system_status_provider = None
 
 
@@ -33,6 +35,12 @@ def set_system_status_provider(provider):
     system_status_provider = provider
 
 
+def set_staff_manager(manager: StaffManager):
+    """Set the global staff manager used for location-aware alert assignment."""
+    global staff_manager
+    staff_manager = manager
+
+
 @alerts_router.get("/", response_model=List[Alert])
 @alerts_router.get("", response_model=List[Alert])
 async def get_alerts(
@@ -41,6 +49,7 @@ async def get_alerts(
     status: Optional[AlertStatus] = None,
     threat_level: Optional[ThreatLevel] = None,
     search: Optional[str] = None,
+    assigned_to: Optional[str] = None,
 ):
     """Get recent alerts with optional filters"""
     if alert_manager is None:
@@ -51,6 +60,7 @@ async def get_alerts(
         status=status,
         threat_level=threat_level,
         search=search,
+        assigned_to=assigned_to,
     )
 
 
@@ -104,8 +114,12 @@ def normalize_alert_payload(payload: AlertCreate) -> Alert:
     detections = payload.detections or {}
     if payload.objects is not None:
         detections["objects"] = payload.objects
-    if payload.motion is not None:
-        detections["motion"] = payload.motion
+    motion_value = payload.motion if payload.motion is not None else payload.motion_score
+    if motion_value is not None:
+        detections["motion"] = motion_value
+        detections["motion_score"] = motion_value
+    if payload.latitude is not None and payload.longitude is not None:
+        detections["location"] = {"lat": payload.latitude, "long": payload.longitude}
 
     return Alert(
         id=payload.id or str(uuid.uuid4()),
@@ -113,12 +127,15 @@ def normalize_alert_payload(payload: AlertCreate) -> Alert:
         threat_level=threat_level,
         timestamp=payload.timestamp or datetime.now(),
         zone=payload.zone or "Camera-1",
+        latitude=payload.latitude,
+        longitude=payload.longitude,
         status=payload.status or AlertStatus.NEW,
         description=payload.description or reason or display_threat,
         reason=reason or payload.description or display_threat,
         snapshot_path=payload.snapshot_path,
         detections=detections or None,
         camera_name=payload.camera_name or payload.zone or "Camera-1",
+        assigned_staff=payload.assigned_staff,
     )
 
 
@@ -130,6 +147,20 @@ async def create_alert(alert: AlertCreate):
         raise HTTPException(status_code=500, detail="Alert manager not initialized")
 
     normalized_alert = normalize_alert_payload(alert)
+    if staff_manager is not None and not normalized_alert.assigned_staff:
+        assigned_staff = staff_manager.find_nearest_staff(
+            normalized_alert.zone,
+            latitude=alert.latitude,
+            longitude=alert.longitude,
+        )
+        if assigned_staff:
+            normalized_alert = normalized_alert.model_copy(
+                update={
+                    "assigned_staff": assigned_staff.model_dump(mode="json"),
+                    "assigned_to": assigned_staff.id,
+                }
+            )
+
     created_alert = alert_manager.add_alert(normalized_alert)
     return AlertResponse(
         success=True,
@@ -197,6 +228,22 @@ async def update_alert_status(payload: AlertStatusUpdate):
         message=f"Alert status updated to {payload.status.value}",
         alert=updated_alert,
     )
+
+
+@stats_router.post("/reassign-alert", response_model=AlertResponse)
+async def reassign_alert(alert_id: str, staff_id: str):
+    if alert_manager is None or staff_manager is None:
+        raise HTTPException(status_code=500, detail="Managers not initialized")
+
+    staff = staff_manager.get_user(staff_id)
+    if not staff:
+        raise HTTPException(status_code=404, detail="Staff not found")
+
+    updated_alert = alert_manager.reassign_alert(alert_id, staff.model_dump(mode="json"))
+    if not updated_alert:
+        raise HTTPException(status_code=404, detail="Alert not found")
+
+    return AlertResponse(success=True, message="Alert reassigned", alert=updated_alert)
 
 
 @alerts_router.patch("/{alert_id}/resolve", response_model=AlertResponse)
